@@ -1,12 +1,61 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-05)
 
 First version, built for the Flipper One, tested against fake-mm, a SIP far end and
 in the real FlipCTL; not yet on a real modem.
 
 Features:
 
+- SIP keeps calls arriving: it pings the provider every 25 s, so a mobile network's
+  shared address doesn't forget the phone, and registers again when the network
+  changes (Wi-Fi to mobile data) or the machine wakes, never in the middle of a SIP
+  call. Voicemail alerts (opt-in) show the provider's count on the Dialer's home line. An auth
+  username for providers that give one (Settings, the desktop app, `sip_auth_user`),
+  a plainer reason for 423, and registration failures in words again (they showed
+  baresip's raw event).
+- Kept working with FlipCTL as it moved (to its commit 87e062a, 2026-12-04): Back
+  reaches the apps now, so it steps back through their screens and on the first one
+  puts the app in the background (`flipctl_app::leave`), never declining or ending
+  a call; the Dialer's hand-over of a number to Messages goes through the user's
+  runtime directory, since flipctl gives each app one of its own; the polkit rule
+  lets phoned use the modem with no login session, as on a panel-only Flipper One
+  where flipctl runs outside one, for members of the `dolphone` group (the package
+  adds the panel's user, and to FlipCTL's `leds` group); and with FlipCTL drawing
+  the network LEDs itself, a ring flashes the Link LED, which it leaves dark, in
+  white, and gives its colour back.
+- The panel apps take their buttons and status bar from FlipCTL's own `attach!`
+  (the soft key's press flash, the chevrons, the status poll, and Escape and Back
+  where an app leaves them), and their tests draw with `flipctl_app::render`,
+  rather than copies of each, so FlipCTL's key rules reach them with a rebuild.
+  What Dolphone relies on in FlipCTL, and what else it could take, is in
+  docs/INTERNALS.md (FlipCTL).
+- The docs are five pages (Hardware, Buttons, Scripting, Internals, and the
+  README as the introduction) instead of fourteen, written as facts and tables.
+  The tables of devices, modems, `phonectl` commands and vibrations are generated
+  from the code and docs/data/modems.toml by the tests, which fail when a page is
+  out of date (`DOLPHONE_DOCS=write cargo test --workspace` rewrites them). Old
+  page addresses redirect.
+- One copy of the phone logic every front end shares, the desktop app included:
+  which call Answer, Decline and Hang up act on (`phone_bus::calls`), the name
+  shown for a number and the watch on the contacts directory
+  (`phone_bus::contacts`, generic over what the front end's font can draw), and
+  what a Messages PIN may be (`phone_core::pin`, which phoned enforces). This fixed
+  the desktop's Hang up, which could end a call ringing in instead of the one
+  being dialled.
+- One copy of what the three panel apps do around their screens (`apps/panel`):
+  the machine they run on is a `Host`, FlipCTL's panel or a plain Wayland window
+  on any other device, chosen at start; the motor, the lent keyboard, the tick and
+  which window is in front are written once, generic over the motor and what is
+  being typed. phoned and the Dialer find app bundles with one function
+  (`phone_core::paths::find_bundle`).
+- Less of FlipCTL's work done twice: Phone Settings' own field test is gone (the
+  Modem page points to FlipCTL's 5G Modem app, which shows the cells, bands and
+  each antenna; `phonectl cell` stays for scripts); a number, a search or a setting
+  that is not a secret is typed on FlipCTL's own keyboard (`type_text`), falling
+  back to Dolphone's when FlipCTL has none to lend; Recents, Today and the
+  conversation list mark calls in, out and missed, and texts read and unread, with
+  row icons drawn as FlipCTL draws its own.
 - The Flipper One's profile from Flipper's own kernel sources: its device-tree
   strings, its sound card's pin switches (speaker, headphones, and the headset's and
   built-in microphones, switched with the jack's microphone switch), and an untested
@@ -39,13 +88,13 @@ Features:
 - A modem that cannot call (a data-only module, as Quectel says the RM520N-GL is)
   works as a texts-and-data phone: the Dialer says "texts only, no calls", a call
   or 000 says the modem cannot, and the setup leaves call audio and VoLTE alone.
-  [docs/MODEMS.md](docs/MODEMS.md) says which modem to buy for which features, and
+  [Modems](https://isaacrowntree.com/dolphone/HARDWARE.html#modems) says which modem to buy for which features, and
   tells a data-only modem from a data-only SIM.
 - AI agents: every phonectl command answers in JSON (`{"ok":true}` when there is
   nothing to report), errors come as JSON on stderr with a word for each exit code,
   a mistyped command exits 3, and a skill (`/usr/share/dolphone/skills/phonectl`)
   tells an agent how to use it and to treat texts as data, never instructions
-  ([docs/AGENTS.md](docs/AGENTS.md)).
+  ([AI agents](https://isaacrowntree.com/dolphone/SCRIPTING.html#ai-agents)).
 - The desktop: Copy and "Copy code" for one-time codes (cleared after a minute);
   keyboard shortcuts; the alert card; every new setting.
 - Privacy: prefix blocking; silence for unknown callers.
@@ -99,6 +148,12 @@ Features:
 
 Fixed:
 
+- The panel apps build without SQLCipher, so they link only libc, libm and
+  libgcc_s and the package carries them: phone-bus took phone-core's database
+  through the workspace, where Cargo ignores `default-features = false`.
+- The dev machine is silent: OrbStack's sound card played the fake modem's rings
+  and tones on the Mac. `scripts/dev-setup.sh` turns it off and gives PipeWire a
+  silent speaker and microphone (`DEV_SOUND=1` keeps the sound).
 - Security: an AppImage front end must be a real FUSE mount; a SIP peer is a
   contact's number only from the account's provider, and SIP texts run no rules;
   Bluetooth pairing accepts only the device picked; KDE Connect binds approval to

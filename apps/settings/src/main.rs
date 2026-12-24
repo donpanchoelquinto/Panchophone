@@ -2,17 +2,16 @@
 
 mod model;
 
-use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use flipctl_app::keyboard::{Exit, TextInput};
-use flipctl_app::{font, Key, StatusSource};
+use flipctl_app::{font, Key};
 use model::{
-    Action, Field, Input, MainRow, Model, NetRow, Page, PrivacyRow, SipRow, ALERT_FLAGS, CALL_FLAGS, MAIN, PRIVACY,
-    SIP, TEXT_FLAGS,
+    Action, Field, Input, MainRow, Model, Page, PrivacyRow, SipRow, ALERT_FLAGS, CALL_FLAGS, MAIN, PRIVACY, SIP,
+    TEXT_FLAGS,
 };
 use phone_bus::{Bus, Event};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -23,64 +22,49 @@ struct App {
     frame: u32,
     /// The keyboard, while a setting is being typed.
     kb: Option<(Field, TextInput)>,
+    /// flipctl's own keyboard, lent over the app for a setting that is neither a
+    /// secret nor a PIN, until it answers.
+    lent: panel::Lent<Field>,
+    /// The machine around Phone Settings: flipctl, or a plain window.
+    host: Box<dyn panel::Host>,
     /// Whether the window had the keyboard at the last tick, and when the
     /// Bluetooth list was last asked for.
     focused: bool,
     bt_asked: Instant,
-    /// When the cells were last asked for, while the Network screen is open.
-    cells_asked: std::cell::Cell<Instant>,
 }
 
-thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-}
-
-fn with_app(f: impl FnOnce(&mut App)) {
-    APP.with(|a| {
-        if let Some(app) = a.borrow_mut().as_mut() {
-            f(app);
-        }
-    });
-}
+panel::slot!(App);
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let bus = Bus::start(|e| {
-        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.event(e)));
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.event(e));
+        });
     });
-    APP.with(|a| *a.borrow_mut() = Some(App::new(ui.clone_strong(), bus)));
+    set_app(App::new(ui.clone_strong(), bus, panel::host()));
     with_app(|app| {
         app.refresh(Page::Main);
         app.draw();
     });
-    let mut status = StatusSource::new(Duration::from_secs(2));
-    flipctl_app::apply_status!(&ui, PanelStatus, status.current());
-    let tick = std::rc::Rc::new(slint::Timer::default());
-    let timer = std::rc::Rc::downgrade(&tick);
-    tick.start(slint::TimerMode::Repeated, KEYBOARD_TICK, move || {
+    let tick = panel::Tick::start(KEYBOARD_TICK, move |pace| {
         with_app(|app| {
             app.frame = app.frame.wrapping_add(1);
-            let focused = window_focused(&app.ui);
+            // flipctl's keyboard may hold the panel while it is up, so its answer
+            // is looked for whether or not this window is in front.
+            app.lent_answer();
+            let focused = panel::in_front(app.ui.window());
             let refocused = focused && !app.focused;
             app.focused = focused;
-            if !focused {
+            if !focused && !app.lent.waiting() {
                 // In the background: nothing to show and nobody to show it to.
-                if let Some(t) = timer.upgrade().filter(|t| t.interval() != IDLE_TICK) {
-                    t.set_interval(IDLE_TICK);
-                }
+                pace.set(IDLE_TICK);
                 return;
-            }
-            if let Some(now) = status.poll() {
-                flipctl_app::apply_status!(&app.ui, PanelStatus, now);
             }
             // A Bluetooth scan fills the list as it goes.
             if app.model.page == Page::Bluetooth && app.bt_asked.elapsed() >= Duration::from_secs(2) {
                 app.bt_asked = Instant::now();
                 app.refresh(Page::Bluetooth);
-            }
-            // The Network screen follows the modem as it moves between cells.
-            if app.model.page == Page::Network && app.cells_asked.get().elapsed() >= CELLS_EVERY {
-                app.refresh(Page::Network);
             }
             // Keys and phoned's answers draw as they come; the tick draws only the
             // keyboard, whose caret blinks and whose keys animate, five times a
@@ -88,22 +72,30 @@ fn main() -> Result<(), slint::PlatformError> {
             if app.kb.is_some() || refocused {
                 app.draw();
             }
-            let want = if app.kb.is_some() { KEYBOARD_TICK } else { IDLE_TICK };
-            if let Some(t) = timer.upgrade().filter(|t| t.interval() != want) {
-                t.set_interval(want);
-            }
+            pace.set(if app.kb.is_some() || app.lent.waiting() { KEYBOARD_TICK } else { IDLE_TICK });
         });
     });
     // A key can open the keyboard, which wants the quick tick straight away.
-    let pace = std::rc::Rc::downgrade(&tick);
+    let pace = tick.pace();
+    let key = std::rc::Rc::new(move |key: Option<Key>, text: &str, down: bool| -> bool {
+        let (used, typing) =
+            with_app(|app| (app.key(key, text, down), app.kb.is_some() || app.lent.waiting())).unwrap_or((true, false));
+        if typing {
+            pace.set(KEYBOARD_TICK);
+        }
+        used
+    });
+    // The panel's buttons, through flipctl's own key handling: the soft key's press
+    // flash, the chevrons, the status bar, and Escape and Back on the main page
+    // (Escape closes, Back goes to the background), so they follow FlipCTL's rules.
+    let (press, release) = (key.clone(), key.clone());
+    let _keys = flipctl_app::attach!(&ui, PanelStatus, AppKeys, move |k| press(Some(k), "", true), move |k| {
+        release(Some(k), "", false);
+    });
+    // Typed characters, which have no button: they type into the keyboard.
     ui.on_keyed(move |text, down| {
-        let mut want = false;
-        with_app(|app| {
-            app.key(text.as_str(), down);
-            want = app.kb.is_some();
-        });
-        if let Some(t) = pace.upgrade().filter(|t| want && t.interval() != KEYBOARD_TICK) {
-            t.set_interval(KEYBOARD_TICK);
+        if Key::from_slint(text.as_str()).is_none() {
+            key(None, text.as_str(), down);
         }
     });
     ui.run()
@@ -113,29 +105,9 @@ fn main() -> Result<(), slint::PlatformError> {
 /// otherwise.
 const KEYBOARD_TICK: Duration = Duration::from_millis(200);
 const IDLE_TICK: Duration = Duration::from_secs(1);
-/// How often the open Network screen asks for the cells again: often enough to
-/// watch a signal change while walking, and ModemManager asks the modem each time.
-const CELLS_EVERY: Duration = Duration::from_secs(3);
-
-/// Whether this window has the keyboard, which is how flipctl marks the app in
-/// front. Slint's public API does not say; the window's own state does, and the
-/// lock file pins the Slint it belongs to. A window never once told it is active
-/// (a compositor that does not say) counts as in front, so nothing that used to
-/// work goes quiet.
-fn window_focused(ui: &AppWindow) -> bool {
-    use slint::ComponentHandle;
-    thread_local! {
-        static EVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    let active = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).active();
-    EVER.with(|ever| {
-        ever.set(ever.get() || active);
-        active || !ever.get()
-    })
-}
 
 impl App {
-    fn new(ui: AppWindow, bus: Bus) -> Self {
+    fn new(ui: AppWindow, bus: Bus, host: Box<dyn panel::Host>) -> Self {
         Self {
             ui,
             model: Model::default(),
@@ -143,30 +115,24 @@ impl App {
             frame: 0,
             kb: None,
             focused: true,
+            lent: Default::default(),
+            host,
             bt_asked: Instant::now(),
-            cells_asked: std::cell::Cell::new(Instant::now()),
         }
     }
 
-    /// A key from the panel (or a real keyboard, which types into the keyboard).
-    fn key(&mut self, text: &str, down: bool) {
+    /// A button from the panel, or a typed character (which types into the
+    /// keyboard). False when Phone Settings leaves the key to flipctl's defaults:
+    /// Escape or Back on the main page (close, or the background).
+    fn key(&mut self, key: Option<Key>, text: &str, down: bool) -> bool {
         if self.kb.is_some() {
-            self.keyboard(Key::from_slint(text), text, down);
-            return;
+            self.keyboard(key, text, down);
+            return true;
         }
-        let Some(k) = Key::from_slint(text) else { return };
-        self.ui.set_pressed_slot(match (down, k.soft_slot()) {
-            (true, Some(slot)) => slot as i32,
-            _ => -1,
-        });
-        self.ui.set_arrow_pressed(match (down, k) {
-            (true, Key::Left) => 1,
-            (true, Key::Right) => 2,
-            _ => 0,
-        });
+        let Some(k) = key else { return true };
         if !down {
             self.draw();
-            return;
+            return true;
         }
         let input = match k {
             Key::Up => Input::Up,
@@ -175,13 +141,46 @@ impl App {
             Key::Right => Input::Right,
             Key::Ok => Input::Ok,
             Key::Escape => Input::Escape,
+            // Back is Escape's step up a page; on the main page, where that would
+            // close Phone Settings, the key is left to flipctl (the background).
+            Key::Back => Input::Escape,
             Key::View => Input::View,
             Key::Edit => Input::Edit,
             Key::Run => Input::Run,
-            _ => return,
+            _ => return true,
         };
-        let actions = self.model.key(input);
+        let mut actions = self.model.key(input);
+        let unused = actions.contains(&Action::Quit);
+        actions.retain(|x| *x != Action::Quit);
         self.act(actions);
+        self.draw();
+        !unused
+    }
+
+    /// Dolphone's own keyboard over the page, for a PIN or a secret, or when flipctl
+    /// has none to lend.
+    fn own_keyboard(&mut self, f: Field, text: &str) {
+        let mut field = TextInput::new(f.title(), text);
+        if f.is_pin() {
+            numeric(&mut field);
+        }
+        self.kb = Some((f, field));
+    }
+
+    /// flipctl's answer from its keyboard, once there is one: the setting on Done,
+    /// nothing on Cancel, and Dolphone's own keyboard if flipctl could not lend one.
+    fn lent_answer(&mut self) {
+        let Some((f, answer)) = self.lent.answer() else { return };
+        match answer {
+            Ok(text) => {
+                let a = self.model.written(f, text);
+                self.act(a);
+            }
+            Err(why) => {
+                eprintln!("flipctl's keyboard: {why}");
+                self.own_keyboard(f, &self.model.field_text(f));
+            }
+        }
         self.draw();
     }
 
@@ -232,6 +231,7 @@ impl App {
                     "voicemail",
                     "sip_account",
                     "sip_proxy",
+                    "sip_auth_user",
                     "sip_password",
                     "sip_use",
                     "long_press_ms",
@@ -268,10 +268,6 @@ impl App {
                 self.bus.run(|c| async move {
                     Ok(vec![Event::ModemSetup { steps: c.modem.setup().await?, applied: false }])
                 })
-            }
-            Page::Network => {
-                self.cells_asked.set(Instant::now());
-                self.bus.refresh_cells();
             }
             Page::About => self.bus.run(|c| async move { Ok(vec![Event::Device(c.settings.device().await?)]) }),
             Page::Privacy => self.bus.run(|c| async move {
@@ -330,7 +326,7 @@ impl App {
             }
             Event::Blocked(b) => m.blocked = b,
             Event::Status(s) => m.status = Some(s),
-            Event::Cells(r) => m.cells = Some(r),
+            Event::Cells(_) => {}
             Event::Placed { kind: "wipe", placed } if placed.pending != 0 => {
                 // Ours to confirm: the owner has just said yes on our own modal.
                 let id = placed.pending;
@@ -431,12 +427,14 @@ impl App {
                     c.settings.revoke_grant(id).await?;
                     Ok(vec![Event::Grants(c.settings.grants().await?)])
                 }),
+                // A setting anyone may see is typed on flipctl's own keyboard. A
+                // secret or a PIN stays on Dolphone's, which stars what is typed.
                 Action::EditText(f) => {
-                    let mut field = TextInput::new(f.title(), &self.model.field_text(f));
-                    if f.is_pin() {
-                        numeric(&mut field);
+                    let text = self.model.field_text(f);
+                    let lent = f.lendable() && self.lent.ask(&*self.host, f, f.title(), &text).is_ok();
+                    if !lent {
+                        self.own_keyboard(f, &text);
                     }
-                    self.kb = Some((f, field));
                 }
                 Action::Wipe => self
                     .bus
@@ -594,7 +592,7 @@ pub fn items(m: &Model) -> (Vec<ListItem>, String, [&'static str; 5]) {
             };
             (rows, "> Blocked numbers".into(), ["Back", "", "", "", "Unblock"])
         }
-        Page::Modem | Page::About | Page::Network => (Vec::new(), String::new(), ["Back", "", "", "", ""]),
+        Page::Modem | Page::About => (Vec::new(), String::new(), ["Back", "", "", "", ""]),
         Page::Calls => {
             let vm = if m.voicemail.is_empty() { "Not set".into() } else { font::fit(&m.voicemail, 90) };
             let mut rows = vec![item("Voicemail number", &vm)];
@@ -620,6 +618,11 @@ pub fn items(m: &Model) -> (Vec<ListItem>, String, [&'static str; 5]) {
                         "Outbound proxy",
                         &if m.sip_proxy.is_empty() { "None".into() } else { font::fit(&m.sip_proxy, 110) },
                     ),
+                    SipRow::AuthUser => item(
+                        "Auth username",
+                        &if m.sip_auth_user.is_empty() { "Same".into() } else { font::fit(&m.sip_auth_user, 110) },
+                    ),
+                    SipRow::Voicemail => toggle("Voicemail alerts", m.flag(phone_api::keys::SIP_VOICEMAIL_NOTICES)),
                     SipRow::Use => adjust("Use it", if m.sip_use == "always" { "Always" } else { "No signal" }),
                     // What went wrong gets the whole line: it is what to fix.
                     SipRow::Status => ListItem {
@@ -633,7 +636,7 @@ pub fn items(m: &Model) -> (Vec<ListItem>, String, [&'static str; 5]) {
                 .collect();
             let edit = matches!(
                 SIP[m.sel().min(SIP.len() - 1)],
-                SipRow::User | SipRow::Password | SipRow::Server | SipRow::Proxy
+                SipRow::User | SipRow::Password | SipRow::Server | SipRow::Proxy | SipRow::AuthUser
             );
             (rows, "> Calls over the internet".into(), ["Back", "", "", if edit { "Edit" } else { "" }, "Select"])
         }
@@ -803,24 +806,12 @@ fn detail(m: &Model) -> Vec<DetailRow> {
             ]
             .into_iter()
             .chain(setup_row(&m.setup))
+            // The cells, bands and each antenna's signal are FlipCTL's own 5G
+            // Modem app's to show, not a second field test here.
+            .chain([DetailRow { kind: 3, label: "Cells: Network > 5G Modem".into(), ..Default::default() }])
             .collect(),
             _ => vec![DetailRow { kind: 3, label: "No modem. Fit one in the M.2 slot.".into(), ..Default::default() }],
         },
-        Page::Network => m
-            .network_rows()
-            .into_iter()
-            .map(|r| match r {
-                NetRow::Head(label, value) => DetailRow {
-                    kind: 5,
-                    label: font::fit(&label, 150).into(),
-                    value: font::fit(&value, 80).into(),
-                    ..Default::default()
-                },
-                NetRow::Value(label, value) => row(&font::fit(&label, 150), &font::fit(&value, 80)),
-                NetRow::Divider => DetailRow { kind: 1, ..Default::default() },
-                NetRow::Text(t) => DetailRow { kind: 3, label: font::fit(&t, 236).into(), ..Default::default() },
-            })
-            .collect(),
         _ => vec![
             row("Dolphone", env!("CARGO_PKG_VERSION")),
             row(
@@ -914,16 +905,13 @@ fn apply(ui: &AppWindow, m: &Model, frame: u32) {
     let strings =
         |s: &[&str]| ModelRc::new(VecModel::from(s.iter().map(|x| SharedString::from(*x)).collect::<Vec<_>>()));
     ui.set_tick(frame as i32);
-    if matches!(m.page, Page::Modem | Page::About | Page::Network) {
+    if matches!(m.page, Page::Modem | Page::About) {
         ui.set_mode(2);
         ui.set_rows(ModelRc::new(VecModel::from(detail(m))));
-        // Fewer rows than when it scrolled (the modem lost a neighbour) pull it back.
-        let offset = if m.page == Page::Network { m.sel().min(m.rows() - 1) } else { 0 };
-        ui.set_detail_offset(offset as i32);
+        ui.set_detail_offset(0);
         ui.set_breadcrumb(
             match m.page {
                 Page::Modem => "> Modem",
-                Page::Network => "> Network",
                 _ => "> About",
             }
             .into(),
@@ -931,11 +919,9 @@ fn apply(ui: &AppWindow, m: &Model, frame: u32) {
         let run = match m.page {
             Page::Modem if m.needs_access() => "Turn on",
             Page::Modem if m.setup_needed() => "Set up",
-            Page::Network => "Refresh",
             _ => "",
         };
-        let view = if m.page == Page::Modem { "Network" } else { "" };
-        ui.set_buttons(strings(&["Back", view, "", "", run]));
+        ui.set_buttons(strings(&["Back", "", "", "", run]));
     } else {
         ui.set_mode(1);
         let (rows, crumb, buttons) = items(m);
@@ -964,18 +950,9 @@ fn apply(ui: &AppWindow, m: &Model, frame: u32) {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use flipctl_app::render::panel;
     use flipctl_app::theme;
-    use flipper_ui::slint_render::{render_frame, FlipperSlintPlatform};
     use phone_api::{BtDevice, ModemStatus, RouteInfo};
-    use slint::platform::software_renderer::MinimalSoftwareWindow;
-    use std::rc::Rc;
-
-    fn panel() -> Rc<MinimalSoftwareWindow> {
-        thread_local! {
-            static WINDOW: Rc<MinimalSoftwareWindow> = FlipperSlintPlatform::install();
-        }
-        WINDOW.with(Rc::clone)
-    }
 
     fn shot(name: &str, m: &Model) {
         let window = panel();
@@ -983,18 +960,14 @@ mod tests {
         apply(&ui, m, 0);
         ui.show().expect("show");
         slint::platform::update_timers_and_animations();
-        let frame: Vec<u8> = render_frame(&window).expect("frame").iter().map(|p| p.0).collect();
+        let frame = flipctl_app::render::frame(&window);
         drop(ui);
         assert!(frame.iter().filter(|p| **p < 128).count() > 200);
         if std::env::var_os("DOLPHONE_RENDER").is_some() {
-            let dir = std::path::Path::new("target/render");
-            std::fs::create_dir_all(dir).unwrap();
-            let f = std::fs::File::create(dir.join(format!("settings-{name}.png"))).unwrap();
-            let mut e =
-                png::Encoder::new(std::io::BufWriter::new(f), u32::from(theme::PANEL_W), u32::from(theme::PANEL_H));
-            e.set_color(png::ColorType::Grayscale);
-            e.set_depth(png::BitDepth::Eight);
-            e.write_header().unwrap().write_image_data(&frame).unwrap();
+            flipctl_app::render::save(
+                &std::path::Path::new("target/render").join(format!("settings-{name}.png")),
+                &frame,
+            );
         }
     }
 
@@ -1038,6 +1011,7 @@ mod tests {
             emergency_only: false,
             state: "ready".into(),
             sip: String::new(),
+            voicemail: 0,
         });
         shot("main", &m);
         m.page = Page::Audio;
@@ -1052,13 +1026,6 @@ mod tests {
             ("carrier profile".into(), "change".into(), String::new()),
         ];
         shot("modem", &m);
-        m.page = Page::Network;
-        m.cells = Some(phone_bus::CellReport::Cells(sample_cells()));
-        shot("network", &m);
-        m.sel[Page::Network as usize] = m.rows() - 1;
-        shot("network-neighbours", &m);
-        m.cells = Some(phone_bus::CellReport::Unsupported);
-        shot("network-nosupport", &m);
         m.page = Page::Calls;
         m.voicemail = "101".into();
         shot("calls", &m);
@@ -1122,60 +1089,34 @@ mod tests {
         shot("wipe", &m);
     }
 
-    /// fake-mm's own cells, and a 5G one on top: what a field test shows.
-    fn sample_cells() -> Vec<phone_api::CellInfo> {
-        use phone_api::CellInfo;
-        let lte = |pci, rsrp, rsrq| CellInfo {
-            operator_id: "50599".into(),
-            pci,
-            channel: 1275,
-            rsrp,
-            rsrq,
-            ..CellInfo::new("lte", false)
-        };
-        vec![
-            CellInfo {
-                serving: true,
-                area: "3010".into(),
-                ci: "8A1C02".into(),
-                timing_advance: 3,
-                ..lte(416, -95.0, -11.0)
-            },
-            CellInfo {
-                serving: true,
-                operator_id: "50599".into(),
-                area: "3010".into(),
-                ci: "1B2C3D4E5".into(),
-                pci: 999,
-                channel: 643334,
-                rsrp: -88.0,
-                rsrq: -10.0,
-                sinr: 17.5,
-                ..CellInfo::new("nr", true)
-            },
-            lte(37, -104.0, -14.5),
-            lte(270, -112.0, -17.0),
-        ]
-    }
-
+    /// The Modem page fits flipctl's detail screen: no more rows than it shows, and
+    /// none wider than the panel.
     #[test]
-    fn network_fits_the_panel() {
-        assert_eq!(model::DETAIL_ROWS as i32, theme::count::DETAIL_VISIBLE_ROWS, "scrolls as flipctl draws");
+    fn modem_page_fits_the_panel() {
         let mut m = Model::default();
-        m.page = Page::Network;
+        m.page = Page::Modem;
+        m.status = Some(ModemStatus {
+            present: true,
+            registered: true,
+            roaming: true,
+            operator: "Fakecom Australia".into(),
+            quality: 72,
+            tech: "LTE".into(),
+            voice: true,
+            own_number: "+61491570110".into(),
+            emergency_only: false,
+            state: "ready".into(),
+            sip: String::new(),
+            voicemail: 0,
+        });
+        m.setup = vec![("volte".into(), "change".into(), String::new())];
+        let rows = detail(&m);
+        assert!(rows.len() as i32 <= theme::count::DETAIL_VISIBLE_ROWS, "{} rows", rows.len());
         let width = |f: &flipctl_app::font::BitmapFont, t: &str| i32::from(f.text_width(t));
         let room = i32::from(theme::PANEL_W) - 2 * 8;
-        for report in [
-            phone_bus::CellReport::Cells(sample_cells()),
-            phone_bus::CellReport::Unsupported,
-            phone_bus::CellReport::Failed("Cannot get cell info: device not yet enabled".into()),
-        ] {
-            m.cells = Some(report);
-            for r in detail(&m) {
-                let (face, gap) = if r.kind == 5 { (&font::ROW_ACTIVE, 8) } else { (&font::ROW, 8) };
-                let w = width(face, &r.label) + if r.value.is_empty() { 0 } else { gap + width(&font::ROW, &r.value) };
-                assert!(w <= room, "{:?} {:?} is {w} wide, the panel has {room}", r.label, r.value);
-            }
+        for r in rows {
+            let w = width(&font::ROW, &r.label) + if r.value.is_empty() { 0 } else { 8 + width(&font::ROW, &r.value) };
+            assert!(w <= room, "{:?} {:?} is {w} wide, the panel has {room}", r.label, r.value);
         }
     }
 
@@ -1194,7 +1135,7 @@ mod tests {
             let bus = Bus::start(move |e| {
                 let _ = tx.send(e);
             });
-            let app = App::new(AppWindow::new().expect("window"), bus);
+            let app = App::new(AppWindow::new().expect("window"), bus, Box::new(panel::Window));
             let mut l = Self { app, rx };
             // Connecting loads the settings; let all of it land before any key,
             // as a person would see the screen fill before pressing.
@@ -1244,15 +1185,11 @@ mod tests {
             self.app.ui.show().expect("show");
             slint::platform::update_timers_and_animations();
             window.request_redraw();
-            let frame: Vec<u8> = render_frame(&window).expect("frame").iter().map(|p| p.0).collect();
-            let dir = std::path::Path::new("target/render/live");
-            std::fs::create_dir_all(dir).unwrap();
-            let f = std::fs::File::create(dir.join(format!("settings-{name}.png"))).unwrap();
-            let mut e =
-                png::Encoder::new(std::io::BufWriter::new(f), u32::from(theme::PANEL_W), u32::from(theme::PANEL_H));
-            e.set_color(png::ColorType::Grayscale);
-            e.set_depth(png::BitDepth::Eight);
-            e.write_header().unwrap().write_image_data(&frame).unwrap();
+            let frame = flipctl_app::render::frame(&window);
+            flipctl_app::render::save(
+                &std::path::Path::new("target/render/live").join(format!("settings-{name}.png")),
+                &frame,
+            );
         }
     }
 
@@ -1307,18 +1244,6 @@ mod tests {
         l.press(Input::Run);
         l.until("the device profile arrives", |m| m.device.is_some());
         l.shot("05-about");
-        l.press(Input::Escape);
-
-        // Modem > Network: fake-mm's serving cell, asked of phoned as the screen opens.
-        l.select(MAIN.len(), at(MainRow::Modem));
-        l.press(Input::Run);
-        l.press(Input::View);
-        l.until("the serving cell arrives", |m| {
-            matches!(&m.cells, Some(phone_bus::CellReport::Cells(c)) if c.iter().any(|c| c.serving && c.ci == "8A1C02"))
-        });
-        l.shot("06-network");
-        l.press(Input::Escape);
-        assert_eq!(l.app.model.page, Page::Modem, "Escape goes back to the Modem page");
         l.press(Input::Escape);
     }
 }

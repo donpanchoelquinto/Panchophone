@@ -3,11 +3,16 @@
 use flipctl_app::font;
 use flipctl_app::paint::{Corners, Surface};
 use flipctl_app::theme::color;
+use phone_bus::icons;
 use phone_core::model::{CallState, Outcome, Route};
 use phone_core::number::{self, Class};
 use phone_core::when;
 
 use crate::model::{Browse, Model, TodayItem, Top, CANNED, KEYS};
+
+/// What a row icon takes from the label: the icon and FlipCTL's gap after it
+/// (icon_text_gap).
+const ICON_W: i32 = 14 + 4;
 
 /// One string on the canvas. `font`: 0 title, 1 row, 2 bold row. `align`: 0
 /// centred on x, -1 starting at x, 1 ending at x.
@@ -27,6 +32,8 @@ pub struct Item {
     pub tag: String,
     pub status: String,
     pub dim: bool,
+    /// A row icon (phone_bus::icons), drawn left of the label.
+    pub icon: Option<&'static [&'static str; 14]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,11 +230,18 @@ fn browse(m: &Model, now: i64) -> View {
                     format!("{op}{tech}{}", if m.status.roaming { " (roaming)" } else { "" })
                 };
                 // What is waiting goes beside the operator: "Fakecom AU - 1 missed".
-                let line = match waiting_strip(m.missed, m.unread) {
-                    Some(w) if m.connected && m.status.present && !m.locked() => format!("{line} - {w}"),
-                    _ => line,
+                // The counts are the point, so they keep their room and the status
+                // text is what gets cut.
+                let reachable = m.status.present || m.status.sip == "registered";
+                let line = match waiting_strip(m.missed, m.unread, m.status.voicemail) {
+                    Some(w) if m.connected && reachable && !m.locked() => {
+                        let w = format!(" - {w}");
+                        let room = 240 - i32::from(font::ROW_ACTIVE.text_width(&font::ascii(&w)));
+                        format!("{}{w}", fit(&line, room.max(40)))
+                    }
+                    _ => fit(&line, 240),
                 };
-                texts.push(t(CX, 18, fit(&line, 240), 1, 0));
+                texts.push(t(CX, 18, line, 1, 0));
             } else if m.locked() && m.classify_typed() != Class::Emergency {
                 // A PIN is not shown, only how many digits have been typed.
                 texts.push(t(CX, 16, "*".repeat(m.number.chars().count()), 2, 0));
@@ -294,26 +308,35 @@ fn browse(m: &Model, now: i64) -> View {
                 .iter()
                 .map(|r| {
                     let outcome = Outcome::from_u8(r.outcome);
-                    let tag = match (outcome, r.direction) {
-                        (Outcome::Missed, _) => "missed",
-                        (Outcome::Declined, _) => "declined",
-                        (Outcome::Blocked, _) => "blocked",
-                        (Outcome::Silenced, _) => "silenced",
-                        (Outcome::Cancelled | Outcome::Failed, _) => "no answer",
-                        (Outcome::Answered, 0) => "in",
-                        (Outcome::Answered, _) => "out",
+                    // In, out and missed are icons, as FlipCTL draws a row's kind;
+                    // the rarer endings keep a word beside the name.
+                    let (icon, tag) = match (outcome, r.direction) {
+                        (Outcome::Missed, _) => (&icons::CALL_MISSED, ""),
+                        (Outcome::Declined, _) => (&icons::CALL_IN, "declined"),
+                        (Outcome::Blocked, _) => (&icons::CALL_IN, "blocked"),
+                        (Outcome::Silenced, _) => (&icons::CALL_MISSED, "silenced"),
+                        (Outcome::Cancelled | Outcome::Failed, _) => (&icons::CALL_OUT, "no answer"),
+                        (Outcome::Answered, 0) => (&icons::CALL_IN, ""),
+                        (Outcome::Answered, _) => (&icons::CALL_OUT, ""),
                     };
                     Item {
-                        label: fit(&m.name_for(&r.peer), 130),
+                        label: fit(&m.name_for(&r.peer), 130 - ICON_W),
                         tag: tag.into(),
                         status: when::short(r.started, now),
                         dim: false,
+                        icon: Some(icon),
                     }
                 })
                 .collect();
             let empty = items.is_empty();
             let items = if empty {
-                vec![Item { label: "No calls yet".into(), tag: String::new(), status: String::new(), dim: true }]
+                vec![Item {
+                    label: "No calls yet".into(),
+                    tag: String::new(),
+                    status: String::new(),
+                    dim: true,
+                    icon: None,
+                }]
             } else {
                 items
             };
@@ -340,6 +363,7 @@ fn browse(m: &Model, now: i64) -> View {
                     tag: speed_key(m, c).map(|k| format!("[{k}]")).unwrap_or_default(),
                     status: c.numbers.first().map(|p| number::display(&p.number, &m.region)).unwrap_or_default(),
                     dim: true,
+                    icon: None,
                 })
                 .collect();
             let empty = items.is_empty();
@@ -349,6 +373,7 @@ fn browse(m: &Model, now: i64) -> View {
                     tag: String::new(),
                     status: "add .vcf files".into(),
                     dim: true,
+                    icon: None,
                 }]
             } else {
                 items
@@ -372,22 +397,25 @@ fn browse(m: &Model, now: i64) -> View {
                 .iter()
                 .map(|i| match i {
                     TodayItem::Missed { peer, count, at } => Item {
-                        label: fit(&m.name_for(peer), 120),
+                        label: fit(&m.name_for(peer), 120 - ICON_W),
                         tag: if *count > 1 { format!("{count} missed") } else { "missed".into() },
                         status: when::short(*at, now),
                         dim: false,
+                        icon: Some(&icons::CALL_MISSED),
                     },
                     TodayItem::Unread { peer, count, at } => Item {
-                        label: fit(&m.name_for(peer), 120),
+                        label: fit(&m.name_for(peer), 120 - ICON_W),
                         tag: format!("{count} new"),
                         status: when::short(*at, now),
                         dim: false,
+                        icon: Some(&icons::UNREAD),
                     },
                     TodayItem::Favourite { key, number } => Item {
                         label: fit(&m.name_for(number), 120),
                         tag: format!("[{key}]"),
                         status: String::new(),
                         dim: true,
+                        icon: None,
                     },
                 })
                 .collect();
@@ -398,6 +426,7 @@ fn browse(m: &Model, now: i64) -> View {
                     tag: String::new(),
                     status: String::new(),
                     dim: true,
+                    icon: None,
                 });
             }
             let (selected, scroll) = window(*sel, items.len());
@@ -422,6 +451,7 @@ fn browse(m: &Model, now: i64) -> View {
                         tag: String::new(),
                         status: if on.is_empty() { "free".into() } else { fit(&m.name_for(on), 110) },
                         dim: on.is_empty(),
+                        icon: None,
                     }
                 })
                 .collect();
@@ -606,13 +636,21 @@ fn speed_key(m: &Model, c: &phone_core::contacts::Contact) -> Option<usize> {
 }
 
 /// "1 missed - 2 texts", or nothing when nothing is waiting.
-pub fn waiting_strip(missed: u32, unread: u32) -> Option<String> {
+pub fn waiting_strip(missed: u32, unread: u32, voicemail: u32) -> Option<String> {
     let plural = |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    match (missed, unread) {
-        (0, 0) => None,
-        (m, 0) => Some(plural(m, "missed call", "missed calls")),
-        (0, u) => Some(plural(u, "new text", "new texts")),
-        (m, u) => Some(format!("{m} missed - {}", plural(u, "text", "texts"))),
+    // One kind alone gets the long words; two or three share the line, short.
+    let long = [
+        (missed, plural(missed, "missed call", "missed calls")),
+        (unread, plural(unread, "new text", "new texts")),
+        (voicemail, plural(voicemail, "new voicemail", "new voicemails")),
+    ];
+    let short =
+        [format!("{missed} missed"), plural(unread, "text", "texts"), plural(voicemail, "voicemail", "voicemails")];
+    let some: Vec<usize> = (0..3).filter(|&i| long[i].0 > 0).collect();
+    match some.as_slice() {
+        [] => None,
+        [i] => Some(long[*i].1.clone()),
+        many => Some(many.iter().map(|&i| short[i].clone()).collect::<Vec<_>>().join(" - ")),
     }
 }
 
@@ -670,6 +708,18 @@ pub fn wrap(text: &str, budget: i32) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_is_waiting_in_words() {
+        use super::waiting_strip;
+        assert_eq!(waiting_strip(0, 0, 0), None);
+        assert_eq!(waiting_strip(1, 0, 0).as_deref(), Some("1 missed call"));
+        assert_eq!(waiting_strip(0, 2, 0).as_deref(), Some("2 new texts"));
+        assert_eq!(waiting_strip(0, 0, 1).as_deref(), Some("1 new voicemail"));
+        assert_eq!(waiting_strip(2, 1, 0).as_deref(), Some("2 missed - 1 text"));
+        assert_eq!(waiting_strip(1, 0, 3).as_deref(), Some("1 missed - 3 voicemails"));
+        assert_eq!(waiting_strip(1, 2, 1).as_deref(), Some("1 missed - 2 texts - 1 voicemail"));
+    }
+
     use super::*;
 
     #[test]

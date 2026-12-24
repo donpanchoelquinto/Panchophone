@@ -15,7 +15,7 @@ const USAGE: &str = "usage: phonectl [--json] <command>
 
 --json prints every result as JSON (watch as one object per line; {\"ok\":true} when
 there is nothing else to say), and errors as {\"error\",\"kind\",\"exit\"} on stderr. For
-AI agents: /usr/share/dolphone/skills/phonectl/SKILL.md (docs/AGENTS.md).
+AI agents: /usr/share/dolphone/skills/phonectl/SKILL.md (docs/SCRIPTING.md).
 
 phone
   status                      modem, signal, operator
@@ -55,7 +55,7 @@ contacts (vCard files in ~/.local/share/dolphone/contacts; changes from here
   contacts import <file.vcf | ->     an export from Google Contacts, iCloud, a phone
                                      (names and numbers only; matches merge)
 
-device (what Dolphone takes this machine to be; see docs/DEVICES.md)
+device (what Dolphone takes this machine to be; see docs/HARDWARE.md)
   device                      the profile in use, and why
   device list                 every profile known
   device use <id|auto>        choose one, or detect again
@@ -263,6 +263,9 @@ async fn run(conn: &zbus::Connection, w: &[&str], json: bool) -> Result<()> {
             let s = ModemProxy::new(conn).await?.status().await?;
             if !s.present {
                 println!("no modem");
+                if !s.sip.is_empty() {
+                    println!("SIP {}", s.sip);
+                }
             } else {
                 println!(
                     "{} {} {}% {}{}{}",
@@ -283,7 +286,8 @@ async fn run(conn: &zbus::Connection, w: &[&str], json: bool) -> Result<()> {
                     println!("number {}", show(&s.own_number));
                 }
             }
-            println!("unread {}  missed {}", messages.unread().await?, calls.missed().await?);
+            let vm = if s.voicemail > 0 { format!("  voicemail {}", s.voicemail) } else { String::new() };
+            println!("unread {}  missed {}{vm}", messages.unread().await?, calls.missed().await?);
         }
         ["dial", rest @ ..] if !rest.is_empty() => placed("call", calls.dial(&rest.join(" ")).await?),
         ["answer"] => calls.answer(pick(&calls, true).await?).await?,
@@ -1153,6 +1157,12 @@ async fn fake(w: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_docs_list_every_command() {
+        let out = format!("```text\n{}\n```\n", super::USAGE.trim_end());
+        phone_core::generated::check("docs/SCRIPTING.md", "phonectl", &out);
+    }
     use super::*;
 
     fn method_error(name: &str, msg: &str) -> anyhow::Error {

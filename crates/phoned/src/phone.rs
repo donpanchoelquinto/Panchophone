@@ -1452,6 +1452,9 @@ impl Phone {
             Some(f) => read_status(&self.system, f).await,
         };
         status.sip = self.sip.status();
+        // Only while SIP is on: a stopped account's count is stale.
+        status.voicemail =
+            if status.sip.is_empty() { 0 } else { self.sip.voicemail.load(std::sync::atomic::Ordering::SeqCst) };
         if let Some(f) = &found {
             if let Some((net, iccid)) = sim_network(&self.system, f).await {
                 if let Ok(mut n) = self.sim_network.lock() {
@@ -2323,6 +2326,11 @@ impl Phone {
                 "a SIP account looks like sip:user@provider.example (optionally ;transport=tls)".into(),
             ));
         }
+        if key == keys::SIP_AUTH_USER.0 && (phone_core::sip::auth_user(value) != value || value.len() > 128) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "an auth username has no spaces, ; > \" or \\, and at most 128 characters".into(),
+            ));
+        }
         if key == keys::SIP_PROXY.0 && !value.is_empty() && !crate::sip::valid_proxy(value) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "a proxy looks like sip:proxy.example (optionally :port and ;transport=tls)".into(),
@@ -2353,7 +2361,15 @@ impl Phone {
                 self.apply_modem_settings(&m).await;
             }
         }
-        if key == keys::SIP_ENABLED.0 || key == keys::SIP_ACCOUNT.0 || key == keys::SIP_PROXY.0 {
+        if [
+            keys::SIP_ENABLED.0,
+            keys::SIP_ACCOUNT.0,
+            keys::SIP_PROXY.0,
+            keys::SIP_AUTH_USER.0,
+            keys::SIP_VOICEMAIL_NOTICES.0,
+        ]
+        .contains(&key)
+        {
             self.sip_changed.notify_one();
         }
         if key == phone_api::keys::CALL_WAITING.0 {
@@ -2623,6 +2639,14 @@ impl Phone {
         let _ = at;
     }
 
+    /// Whether a SIP call is ringing, live, or just starting (baresip has told of
+    /// it in the last 30 s but phoned has not taken it on yet).
+    pub async fn has_sip_call(&self) -> bool {
+        let st = self.state.lock().await;
+        st.calls.values().any(|c| c.sip.is_some())
+            || st.sip_early.values().any(|(at, _)| at.elapsed() < Duration::from_secs(30))
+    }
+
     /// baresip went away: its calls are over.
     pub async fn sip_lost(self: &Arc<Self>) {
         let ids: Vec<u32> =
@@ -2712,6 +2736,7 @@ pub fn no_modem() -> ModemStatus {
         emergency_only: true,
         state: String::new(),
         sip: String::new(),
+        voicemail: 0,
     }
 }
 

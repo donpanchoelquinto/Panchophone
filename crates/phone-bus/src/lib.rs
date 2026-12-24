@@ -11,8 +11,11 @@
 //! reload what it shows.
 
 pub mod alerts;
+pub mod calls;
+pub mod contacts;
 pub mod files;
 pub mod haptics;
+pub mod icons;
 
 use std::future::Future;
 use std::pin::Pin;
